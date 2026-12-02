@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from openpyxl import load_workbook
-import psycopg
+from openpyxl import Workbook
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_GROUP_ID = os.getenv("ALLOWED_GROUP_ID", "").strip()
 CUSTOMERS_FILE = Path(os.getenv("CUSTOMERS_FILE", "customers.xlsx").strip())
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 ADMIN_USER_IDS = {
     int(value.strip())
     for value in os.getenv("ADMIN_USER_IDS", "").split(",")
@@ -66,83 +65,73 @@ def has_suffix(value: object, suffix: str) -> bool:
 
 
 def find_records(suffix: str) -> list[dict[str, str]]:
-    if not CUSTOMERS_FILE.is_file() and not DATABASE_URL:
+    if not CUSTOMERS_FILE.is_file():
         raise FileNotFoundError
 
     matches = []
-    if CUSTOMERS_FILE.is_file():
-        workbook = load_workbook(CUSTOMERS_FILE, read_only=True, data_only=True)
-        try:
-            sheet = workbook["고객"] if "고객" in workbook.sheetnames else workbook[workbook.sheetnames[0]]
-            rows = sheet.iter_rows(values_only=True)
-            headers = next(rows, ())
-            kinds = [column_kind(cell_text(value)) for value in headers]
-            name_index = next((i for i, kind in enumerate(kinds) if kind == "name"), 0)
-            number_index = next((i for i, kind in enumerate(kinds) if kind == "number"), 1)
-            other_indexes = [i for i, kind in enumerate(kinds) if kind == "other"]
-            if not other_indexes:
-                other_indexes = [i for i in range(len(headers)) if i not in {name_index, number_index}]
+    workbook = load_workbook(CUSTOMERS_FILE, read_only=True, data_only=True)
+    try:
+        sheet = workbook["고객"] if "고객" in workbook.sheetnames else workbook[workbook.sheetnames[0]]
+        rows = sheet.iter_rows(values_only=True)
+        headers = next(rows, ())
+        kinds = [column_kind(cell_text(value)) for value in headers]
+        name_index = next((i for i, kind in enumerate(kinds) if kind == "name"), 0)
+        number_index = next((i for i, kind in enumerate(kinds) if kind == "number"), 1)
+        other_indexes = [i for i, kind in enumerate(kinds) if kind == "other"]
+        if not other_indexes:
+            other_indexes = [i for i in range(len(headers)) if i not in {name_index, number_index}]
 
-            for row in rows:
-                if not any(has_suffix(value, suffix) for value in row):
-                    continue
-                values = [cell_text(value) for value in row]
-                name = values[name_index] if name_index < len(values) else ""
-                number = values[number_index] if number_index < len(values) else ""
-                if not number or not has_suffix(number, suffix):
-                    number = next((value for value in values if has_suffix(value, suffix)), number)
-                other = " / ".join(values[i] for i in other_indexes if i < len(values) and values[i])
-                matches.append({"name": name, "number": number, "other": other})
-        finally:
-            workbook.close()
-
-    if DATABASE_URL:
-        with psycopg.connect(DATABASE_URL) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """CREATE TABLE IF NOT EXISTS customers (
-                        id BIGSERIAL PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        phone TEXT NOT NULL,
-                        other TEXT NOT NULL DEFAULT '',
-                        created_by BIGINT,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    )"""
-                )
-                cursor.execute(
-                    """SELECT name, phone, other FROM customers
-                       WHERE RIGHT(REGEXP_REPLACE(COALESCE(name, ''), '[^0-9]', '', 'g'), 4) = %s
-                          OR RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 4) = %s
-                          OR RIGHT(REGEXP_REPLACE(COALESCE(other, ''), '[^0-9]', '', 'g'), 4) = %s
-                       ORDER BY created_at DESC""",
-                    (suffix, suffix, suffix),
-                )
-                matches.extend(
-                    {"name": name or "", "number": phone or "", "other": other or ""}
-                    for name, phone, other in cursor.fetchall()
-                )
+        for row in rows:
+            if not any(has_suffix(value, suffix) for value in row):
+                continue
+            values = [cell_text(value) for value in row]
+            name = values[name_index] if name_index < len(values) else ""
+            number = values[number_index] if number_index < len(values) else ""
+            if not number or not has_suffix(number, suffix):
+                number = next((value for value in values if has_suffix(value, suffix)), number)
+            other = " / ".join(values[i] for i in other_indexes if i < len(values) and values[i])
+            matches.append({"name": name, "number": number, "other": other})
+    finally:
+        workbook.close()
     return matches
 
 
-def add_customer(name: str, phone: str, other: str, user_id: int | None) -> None:
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured")
-    with psycopg.connect(DATABASE_URL) as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """CREATE TABLE IF NOT EXISTS customers (
-                    id BIGSERIAL PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    phone TEXT NOT NULL,
-                    other TEXT NOT NULL DEFAULT '',
-                    created_by BIGINT,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )"""
-            )
-            cursor.execute(
-                "INSERT INTO customers (name, phone, other, created_by) VALUES (%s, %s, %s, %s)",
-                (name, phone, other, user_id),
-            )
+def add_customers(records: list[tuple[str, str, str]]) -> None:
+    CUSTOMERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if CUSTOMERS_FILE.is_file():
+        workbook = load_workbook(CUSTOMERS_FILE)
+        sheet = workbook["고객"] if "고객" in workbook.sheetnames else workbook[workbook.sheetnames[0]]
+        headers = [cell_text(sheet.cell(row=1, column=i).value) for i in range(1, max(sheet.max_column, 3) + 1)]
+        kinds = [column_kind(value) for value in headers]
+        name_index = next((i for i, kind in enumerate(kinds) if kind == "name"), 0)
+        number_index = next((i for i, kind in enumerate(kinds) if kind == "number"), 1)
+        other_index = next((i for i, kind in enumerate(kinds) if kind == "other"), 2)
+        if not any(headers):
+            sheet.cell(row=1, column=1, value="이름")
+            sheet.cell(row=1, column=2, value="번호")
+            sheet.cell(row=1, column=3, value="기타")
+    else:
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "고객"
+        sheet.append(["이름", "번호", "기타"])
+        name_index, number_index, other_index = 0, 1, 2
+
+    for name, phone, other in records:
+        row_index = sheet.max_row + 1
+        sheet.cell(row=row_index, column=name_index + 1, value=name)
+        phone_cell = sheet.cell(row=row_index, column=number_index + 1, value=phone)
+        phone_cell.number_format = "@"
+        sheet.cell(row=row_index, column=other_index + 1, value=other)
+
+    temp_file = CUSTOMERS_FILE.with_name(CUSTOMERS_FILE.name + ".tmp")
+    try:
+        workbook.save(temp_file)
+        workbook.close()
+        temp_file.replace(CUSTOMERS_FILE)
+    finally:
+        if temp_file.exists():
+            temp_file.unlink()
 
 
 async def audit_lookup(
@@ -242,29 +231,60 @@ async def command_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not ALLOWED_GROUP_ID or str(chat.id) != ALLOWED_GROUP_ID:
         return
 
-    payload = message.text.partition(" ")[2].strip()
-    parts = [part.strip() for part in payload.split("|", maxsplit=2)]
-    if len(parts) < 2 or not parts[0] or not parts[1]:
-        await message.reply_text("사용법: /add 이름 | 번호 | 기타(선택)")
+    lines = message.text.splitlines()
+    first_line = lines[0].strip()
+    if not re.match(r"^\+추가(?:\s|$)", first_line):
         return
+    inline_record = first_line[len("+추가"):].strip()
+    input_lines = ([inline_record] if inline_record else []) + lines[1:]
+    records = []
+    for line_number, line in enumerate(input_lines, start=2 if not inline_record else 1):
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(maxsplit=2)
+        if len(parts) < 2:
+            await message.reply_text(
+                f"{line_number}번째 줄 형식을 확인해 주세요. 이름 번호 기타 순서로 입력합니다."
+            )
+            return
+        name, phone = parts[0], parts[1]
+        other = parts[2] if len(parts) == 3 else ""
+        digits = re.sub(r"\D", "", phone)
+        if len(digits) < 8:
+            await message.reply_text(
+                f"{line_number}번째 줄 번호를 확인해 주세요. 숫자 8자리 이상이어야 합니다."
+            )
+            return
+        records.append((name, phone, other))
 
-    name, phone = parts[0], parts[1]
-    other = parts[2] if len(parts) == 3 else ""
-    digits = re.sub(r"\D", "", phone)
-    if len(digits) < 8:
-        await message.reply_text("번호를 확인해 주세요. 010 또는 숫자 8자리 이상이어야 합니다.")
+    if not records:
+        await message.reply_text(
+            "사용법:\n+추가\n이름 번호 기타\n이름 번호 기타\n번호는 공백 없이 입력해 주세요."
+        )
         return
     try:
-        add_customer(name, phone, other, update.effective_user.id if update.effective_user else None)
-    except RuntimeError:
-        await message.reply_text("실시간 추가용 데이터베이스가 아직 연결되지 않았습니다.")
-        return
+        add_customers(records)
     except Exception:
         logger.exception("Customer insert failed")
         await message.reply_text("고객 정보를 저장하지 못했습니다. 관리자에게 문의해 주세요.")
         return
 
-    await message.reply_text(f"추가 완료. *{digits[-4:]}로 바로 조회할 수 있습니다.")
+    await message.reply_text(
+        f"{len(records)}건 추가 완료. 각 번호 끝 4자리로 바로 조회할 수 있습니다."
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None or not message.text:
+        return
+    if message.text.strip().startswith("+추가"):
+        await command_add(update, context)
+        return
+    match = SUFFIX_PATTERN.fullmatch(message.text.strip())
+    if match:
+        await run_lookup(update, context, match.group(1))
 
 
 def main() -> None:
@@ -274,8 +294,7 @@ def main() -> None:
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("lookup", command_lookup))
-    app.add_handler(CommandHandler("add", command_add))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, star_lookup))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     logger.info("Bot is starting")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
