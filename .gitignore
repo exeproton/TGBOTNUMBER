@@ -4,4 +4,7 @@ __pycache__/
 *.py[cod]
 customers.xlsx
 data/
+outputs/
+*.xlsx
+*.ods
 
