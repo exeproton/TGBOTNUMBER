@@ -209,6 +209,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def show_ids(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None:
+        return
+    user_id = user.id if user else "확인할 수 없음"
+    await message.reply_text(f"그룹 ID: {chat.id}\n직원 사용자 ID: {user_id}")
+
+
 async def star_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text.strip()
     match = SUFFIX_PATTERN.fullmatch(text)
@@ -293,6 +303,7 @@ def main() -> None:
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("id", show_ids))
     app.add_handler(CommandHandler("lookup", command_lookup))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     logger.info("Bot is starting")
