@@ -256,17 +256,18 @@ async def run_full_number_checks(
             lines.append(f"{query} 검색결과없음")
             continue
 
-        lines.append(f"{query} 검색결과있음 ({len(matches)}건)")
-        for index, record in enumerate(matches[:MAX_RESULTS], start=1):
-            lines.append(f"{index}. {record['number'] or '(번호 없음)'} 검색결과도출")
-            lines.append(f"이름: {record['name'] or '(이름 없음)'}")
+        lines.append("------------------------------")
+        lines.append(f"X {query} 검색결과있음 ({len(matches)}건)")
+        for record in matches[:MAX_RESULTS]:
+            lines.append(f"-이름: {record['name'] or '(이름 없음)'}")
             if record["other"]:
                 other = record["other"]
                 if len(other) > MAX_FIELD_LENGTH:
                     other = other[:MAX_FIELD_LENGTH] + "…"
-                lines.append(f"기타: {other}")
+                lines.append(f"-기타: {other}")
         if len(matches) > MAX_RESULTS:
             lines.append(f"상위 {MAX_RESULTS}건만 표시했습니다.")
+        lines.append("------------------------------")
 
     # Split long batches into Telegram-sized messages while keeping every line intact.
     chunk = ""
