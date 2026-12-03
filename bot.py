@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -64,7 +65,15 @@ def has_suffix(value: object, suffix: str) -> bool:
     return False
 
 
-def find_records(suffix: str) -> list[dict[str, str]]:
+def has_full_number(value: object, number: str) -> bool:
+    text = cell_text(value)
+    return any(
+        re.sub(r"\D", "", match.group(0)) == number
+        for match in DIGIT_SEQUENCE_PATTERN.finditer(text)
+    )
+
+
+def find_records_matching(matcher: Callable[[object], bool]) -> list[dict[str, str]]:
     if not CUSTOMERS_FILE.is_file():
         raise FileNotFoundError
 
@@ -82,18 +91,26 @@ def find_records(suffix: str) -> list[dict[str, str]]:
             other_indexes = [i for i in range(len(headers)) if i not in {name_index, number_index}]
 
         for row in rows:
-            if not any(has_suffix(value, suffix) for value in row):
+            if not any(matcher(value) for value in row):
                 continue
             values = [cell_text(value) for value in row]
             name = values[name_index] if name_index < len(values) else ""
             number = values[number_index] if number_index < len(values) else ""
-            if not number or not has_suffix(number, suffix):
-                number = next((value for value in values if has_suffix(value, suffix)), number)
+            if not number or not matcher(number):
+                number = next((value for value in values if matcher(value)), number)
             other = " / ".join(values[i] for i in other_indexes if i < len(values) and values[i])
             matches.append({"name": name, "number": number, "other": other})
     finally:
         workbook.close()
     return matches
+
+
+def find_records(suffix: str) -> list[dict[str, str]]:
+    return find_records_matching(lambda value: has_suffix(value, suffix))
+
+
+def find_records_by_full_number(number: str) -> list[dict[str, str]]:
+    return find_records_matching(lambda value: has_full_number(value, number))
 
 
 def add_customers(records: list[tuple[str, str, str]]) -> None:
@@ -203,6 +220,67 @@ async def run_lookup(
     await message.reply_text("\n".join(lines))
 
 
+async def run_full_number_checks(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    queries: list[str],
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or chat.type not in {"group", "supergroup"}:
+        return
+    if not ALLOWED_GROUP_ID or str(chat.id) != ALLOWED_GROUP_ID:
+        return
+
+    lines: list[str] = []
+    for query in queries:
+        number = re.sub(r"\D", "", query)
+        if not re.fullmatch(r"\d{8,}", number):
+            lines.append(f"{query} 번호 형식 확인 필요 (숫자 8자리 이상)")
+            continue
+
+        try:
+            matches = find_records_by_full_number(number)
+        except FileNotFoundError:
+            await message.reply_text("고객 엑셀 파일을 찾지 못했습니다. 관리자에게 문의해 주세요.")
+            await audit_lookup(update, context, number[-4:], "파일 없음")
+            return
+        except Exception:
+            logger.exception("Customer workbook lookup failed")
+            await message.reply_text("고객 파일을 읽지 못했습니다. 관리자에게 문의해 주세요.")
+            await audit_lookup(update, context, number[-4:], "오류")
+            return
+
+        await audit_lookup(update, context, number[-4:], len(matches))
+        if not matches:
+            lines.append(f"{query} 검색결과없음")
+            continue
+
+        lines.append(f"{query} 검색결과있음 ({len(matches)}건)")
+        for index, record in enumerate(matches[:MAX_RESULTS], start=1):
+            lines.append(f"{index}. {record['number'] or '(번호 없음)'} 검색결과도출")
+            lines.append(f"이름: {record['name'] or '(이름 없음)'}")
+            if record["other"]:
+                other = record["other"]
+                if len(other) > MAX_FIELD_LENGTH:
+                    other = other[:MAX_FIELD_LENGTH] + "…"
+                lines.append(f"기타: {other}")
+        if len(matches) > MAX_RESULTS:
+            lines.append(f"상위 {MAX_RESULTS}건만 표시했습니다.")
+
+    # Split long batches into Telegram-sized messages while keeping every line intact.
+    chunk = ""
+    for line in lines:
+        candidate = f"{chunk}\n{line}" if chunk else line
+        if len(candidate) > 3500 and chunk:
+            await message.reply_text(chunk)
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await message.reply_text(chunk)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "그룹방에서 * 뒤에 전화번호 끝 4자리를 입력하면 고객을 조회합니다."
@@ -292,7 +370,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if message.text.strip().startswith("+추가"):
         await command_add(update, context)
         return
-    match = SUFFIX_PATTERN.fullmatch(message.text.strip())
+    text = message.text.strip()
+    if text == "*조회" or text.startswith("*조회\n"):
+        numbers = [line.strip() for line in text.splitlines()[1:] if line.strip()]
+        if not numbers:
+            await message.reply_text("사용법:\n*조회\n01011118888\n02-1234-5678")
+            return
+        await run_full_number_checks(update, context, numbers)
+        return
+
+    match = SUFFIX_PATTERN.fullmatch(text)
     if match:
         await run_lookup(update, context, match.group(1))
 
