@@ -68,7 +68,8 @@ def has_suffix(value: object, suffix: str) -> bool:
 def has_full_number(value: object, number: str) -> bool:
     text = cell_text(value)
     return any(
-        re.sub(r"\D", "", match.group(0)) == number
+        (digits := re.sub(r"\D", "", match.group(0))) == number
+        or digits.endswith(number[-4:])
         for match in DIGIT_SEQUENCE_PATTERN.finditer(text)
     )
 
