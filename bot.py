@@ -259,8 +259,10 @@ async def run_full_number_checks(
 
         lines.append("------------------------------")
         lines.append(f"X {query} 검색결과있음 ({len(matches)}건)")
-        for record in matches[:MAX_RESULTS]:
-            lines.append(f"-이름: {record['name'] or '(이름 없음)'}")
+        for index, record in enumerate(matches[:MAX_RESULTS], start=1):
+            name = record["name"] or "(이름 없음)"
+            number = record["number"] or "(번호 없음)"
+            lines.append(f"{index}. 이름: {name} ({number})")
             if record["other"]:
                 other = record["other"]
                 if len(other) > MAX_FIELD_LENGTH:
